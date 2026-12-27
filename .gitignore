@@ -22,3 +22,8 @@ Thumbs.db
 # Вариант 2: Git LFS — выполните `git lfs track "model.safetensors"` и затем
 #            `git add -f model.safetensors` (файл добавлен в .gitattributes).
 model.safetensors
+
+# Результаты дообучения (train.py) — сотни мегабайт, в git не нужны
+kushka_dumb_cat/
+kushka_dumb_cat.zip
+kushka_checkpoints/
