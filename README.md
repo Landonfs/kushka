@@ -147,7 +147,7 @@ pip install -r requirements.txt
 
 ### 4. Положите файлы модели и ресурсы
 
-Убедитесь, что в папке проекта лежат:
+Скачайте `model.safetensors` из [Releases → Кушка v1.0](https://github.com/Landonfs/kushka/releases/tag/v1.0) и положите в папку проекта. Убедитесь, что рядом лежат:
 
 - `config.json`, `generation_config.json`, `model.safetensors`, `tokenizer.json`, `tokenizer_config.json`;
 - гифки: `ничего не делает.gif`, `пишет.gif`, `веселый.gif`, `рандом действие.gif`, `приятно.gif`;
@@ -175,6 +175,8 @@ python -c "import os; print([f for f in os.listdir('.') if f.endswith(('.json','
 | Формат весов | `model.safetensors`, float32 (~501 МБ) |
 
 Модель используется через собственную компактную реализацию GPT-2 на PyTorch (`run.py`) — библиотека `transformers` не требуется, достаточно файлов `config.json`, `generation_config.json`, `model.safetensors`, `tokenizer.json`, `tokenizer_config.json` в папке проекта.
+
+> 📦 **Скачать веса:** [Releases → Кушка v1.0](https://github.com/Landonfs/kushka/releases/tag/v1.0) — файл `model.safetensors` (~501 МБ). Положите его в папку проекта рядом с `app.py`.
 
 > ⚠️ **Важно:** обычный `git push` не примет `model.safetensors` (501 МБ больше лимита GitHub в 100 МБ на файл). Используйте **GitHub Releases**, **Git LFS** или **Hugging Face Hub** — подробности в разделе [Публикация на GitHub](#публикация-на-github).
 >
