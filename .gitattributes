@@ -1,0 +1,10 @@
+* text=auto
+
+# Большие бинарные файлы — только через Git LFS (если выберете этот способ)
+*.safetensors filter=lfs diff=lfs merge=lfs -text
+
+# Медиа
+*.png binary
+*.jpg binary
+*.gif binary
+*.mp3 binary

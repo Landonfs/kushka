@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Тесты и временные файлы
+.pytest_cache/
+*.log
+
+# Веса модели (501 МБ). GitHub не принимает файлы больше 100 МБ обычным git push.
+# Вариант 1 (рекомендуется): прикрепите model.safetensors к GitHub Release — см. README.
+# Вариант 2: Git LFS — выполните `git lfs track "model.safetensors"` и затем
+#            `git add -f model.safetensors` (файл добавлен в .gitattributes).
+model.safetensors

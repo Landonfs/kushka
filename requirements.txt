@@ -1,0 +1,17 @@
+# Кушка — зависимости Python
+#
+# Установка (Windows/Linux/macOS, CPU или GPU):
+#   pip install -r requirements.txt
+#
+# Для CUDA-сборки torch сначала установите его с сайта PyTorch:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu126
+#   pip install -r requirements.txt
+#
+# tkinter входит в стандартный установщик Python для Windows.
+# На Linux может понадобиться системный пакет python3-tk.
+
+torch>=2.0
+tokenizers>=0.20
+safetensors>=0.4
+numpy>=1.24
+Pillow>=10.0
