@@ -22,3 +22,6 @@ Thumbs.db
 # Вариант 2: Git LFS — выполните `git lfs track "model.safetensors"` и затем
 #            `git add -f model.safetensors` (файл добавлен в .gitattributes).
 model.safetensors
+
+# Архивы с моделями/ресурсами (например, kushka_medium_v4 .zip) — не коммитим.
+*.zip

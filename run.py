@@ -6,7 +6,7 @@ run.py — запуск локальной языковой модели (GPT-2)
 Примеры:
     python run.py                              # чат с Кушкой (интерактивно)
     python run.py "Привет, как дела?"          # один ответ Кушки и выход
-    python run.py "Сколько будет 2+2?" -t 0.35 -n 28
+    python run.py "Сколько будет 2+2?" -t 0.35 -n 60
     python run.py --raw "Жил-был старик"       # обычное продолжение текста без диалога
     python run.py "..." --quiet > result.txt   # без статистики, чистый текст
 
@@ -14,11 +14,14 @@ run.py — запуск локальной языковой модели (GPT-2)
 Модель берётся из папки рядом со скриптом (или из --model-dir).
 
 По умолчанию включены параметры обычного общения:
-    temperature=0.65, top_k=35, top_p=0.82, repetition_penalty=1.3,
-    no_repeat_ngram_size=3, max_new_tokens=28.
+    temperature=0.72, top_k=50, top_p=0.9, repetition_penalty=1.22,
+    max_new_tokens=45, min_new_tokens=2 (no_repeat_ngram_size выключен).
+Модель загружается в float16 (на GPU; на CPU — float32, там он быстрее).
 
 В режиме чата диалог подаётся модели в формате «Ты: ... / Кушка: ...»,
-а генерация останавливается, как только модель пытается начать реплику «Ты:».
+в контекст идут только последние 4 сообщения (2 обмена), ответ обрезается
+после второго предложения, а генерация останавливается, как только модель
+пытается начать реплику «Ты:».
 """
 
 from __future__ import annotations
@@ -300,8 +303,11 @@ def _dtype_candidates(dtype_pref: str, device_type: str) -> list[torch.dtype]:
             print("[!] float16 на CPU медленный — использую float32.", file=sys.stderr)
             dt = torch.float32
         return [dt]
-    # На этой модели float32 на GPU оказался быстрее float16 (проверено на GTX 1660 SUPER:
-    # ~180 против ~140 ток/с), поэтому auto = float32 везде.
+    # По умолчанию — float16 на GPU (меньше памяти и быстрее на средней модели),
+    # с запасным float32, если float16 почему-то не заведётся.
+    # На CPU float16 медленный, поэтому там сразу float32.
+    if device_type == "cuda":
+        return [torch.float16, torch.float32]
     return [torch.float32]
 
 
@@ -414,14 +420,18 @@ def load_model(model_dir: Path, device_pref: str, dtype_pref: str):
 
 @dataclass
 class GenParams:
-    # Параметры «обычного общения» из настроек модели
-    max_tokens: int = 28
-    temperature: float = 0.65
-    top_k: int = 35
-    top_p: float = 0.82
-    rep: float = 1.3
-    no_repeat_ngram: int = 3
+    # Параметры «обычного общения» из настроек модели (Кушка medium v4)
+    max_tokens: int = 45
+    min_tokens: int = 2
+    temperature: float = 0.72
+    top_k: int = 50
+    top_p: float = 0.9
+    rep: float = 1.22
+    no_repeat_ngram: int = 0
     seed: int | None = None
+
+
+MAX_REPLY_SENTENCES = 2  # ответ обрезается после второго предложения
 
 
 USER_NAME = "Ты"
@@ -451,7 +461,21 @@ REASON_TEXT = {
     "interrupted": "прервано",
     "empty": "пусто",
     "user_turn": "начало реплики «Ты:»",
+    "sentences": "два предложения",
 }
+
+# Концы предложений: . ! ? (возможно, несколько подряд или с закрывающей кавычкой/скобкой)
+_SENTENCE_END_RE = re.compile(r"(?:(?<!\d)\.(?!\d)|[!?])+[»\"')\]]*")
+
+
+def _sentence_cut_index(text: str, max_sentences: int = MAX_REPLY_SENTENCES) -> int | None:
+    """Индекс сразу после max_sentences-го конца предложения или None, если их меньше."""
+    if max_sentences <= 0:
+        return None
+    for i, m in enumerate(_SENTENCE_END_RE.finditer(text), start=1):
+        if i == max_sentences:
+            return m.end()
+    return None
 
 
 class Generator:
@@ -483,8 +507,11 @@ class Generator:
         self.cache = model.make_cache()
         self.seen = torch.zeros(self.vocab_size, dtype=torch.bool, device=device)
 
-    def _sample(self, logits: torch.Tensor, p: GenParams, banned_ngram=()) -> int:
+    def _sample(self, logits: torch.Tensor, p: GenParams, banned_ngram=(), forbid_eos: bool = False) -> int:
         logits = logits.float().masked_fill(self.banned_mask, float("-inf"))
+        if forbid_eos:
+            # min_new_tokens: первые токены не могут быть стоп-токеном
+            logits[list(self.eos_ids)] = float("-inf")
         if p.rep != 1.0:
             penalized = torch.where(logits > 0, logits / p.rep, logits * p.rep)
             logits = torch.where(self.seen, penalized, logits)
@@ -517,8 +544,9 @@ class Generator:
     def generate(self, prompt: str, p: GenParams, on_text=None) -> tuple[str, dict]:
         """Продолжает prompt. on_text(кусок_текста) вызывается по мере печати.
 
-        Генерация останавливается на EOS, лимите токенов/контекста или когда модель
-        начинает новую реплику пользователя («Ты:» с новой строки) — чтобы не отвечать за него.
+        Генерация останавливается на EOS (но не раньше min_tokens токенов), лимите
+        токенов/контекста, после двух предложений или когда модель начинает новую
+        реплику пользователя («Ты:» с новой строки) — чтобы не отвечать за него.
         Возвращает (напечатанный_текст, статистика).
         """
         t0 = time.perf_counter()
@@ -555,7 +583,7 @@ class Generator:
         # Хвост, который может оказаться началом «\nТы:», придерживаем до следующего токена.
         acc = ""
         emitted = 0
-        stopped_by_user = False
+        stopped = False
 
         def push(text: str) -> None:
             nonlocal emitted
@@ -573,7 +601,8 @@ class Generator:
                     if ng > 0:
                         key = tuple(all_ids[-(ng - 1):]) if ng > 1 else ()
                         banned_ngram = ngram_next.get(key, ())
-                    next_id = self._sample(logits, p, banned_ngram)
+                    next_id = self._sample(logits, p, banned_ngram,
+                                           forbid_eos=(len(generated) < p.min_tokens))
                     if next_id in self.eos_ids:
                         reason = "eos"
                         break
@@ -589,11 +618,17 @@ class Generator:
                     if delta:
                         acc += delta
                         match = USER_TURN_RE.search(acc)
-                        if match is not None:
-                            # Модель начала реплику пользователя («Ты:») — обрезаем и выходим
-                            push(acc[emitted:match.start()])
-                            stopped_by_user = True
-                            reason = "user_turn"
+                        sent_end = _sentence_cut_index(acc)
+                        if match is not None or sent_end is not None:
+                            if match is not None and (sent_end is None or match.start() <= sent_end):
+                                # Модель начала реплику пользователя («Ты:») — обрезаем и выходим
+                                push(acc[emitted:match.start()])
+                                reason = "user_turn"
+                            else:
+                                # Уже два предложения — дальше не генерируем
+                                push(acc[emitted:sent_end])
+                                reason = "sentences"
+                            stopped = True
                             break
                         pending = acc[emitted:]
                         hold_from = len(pending)
@@ -619,9 +654,9 @@ class Generator:
         tail = stream.flush()
         if tail:
             acc += tail
-        if not stopped_by_user and emitted < len(acc):
+        if not stopped and emitted < len(acc):
             push(acc[emitted:])
-        out_text = acc[:emitted] if stopped_by_user else acc
+        out_text = acc[:emitted] if stopped else acc
 
         seconds = max(time.perf_counter() - t0, 1e-9)
         info = {
@@ -640,25 +675,46 @@ class Generator:
 
 def describe_params(p: GenParams) -> str:
     seed = "случайный" if p.seed is None else str(p.seed)
-    return (f"длина={p.max_tokens}, температура={p.temperature:g}, top_k={p.top_k}, "
-            f"top_p={p.top_p:g}, штраф повторов={p.rep:g}, запрет повтора n-грамм={p.no_repeat_ngram}, "
-            f"seed={seed}")
+    return (f"длина={p.max_tokens}, минимум={p.min_tokens}, температура={p.temperature:g}, "
+            f"top_k={p.top_k}, top_p={p.top_p:g}, штраф повторов={p.rep:g}, "
+            f"запрет повтора n-грамм={p.no_repeat_ngram}, seed={seed}")
+
+
+# Попытка написать реплику пользователя «Ты: ...» — в начале строки, после
+# знака препинания или с новой строки (но не внутри слова вроде «мечты:»).
+_USER_ATTEMPT_RE = re.compile(r"(?<![\w])Ты[ \t]*:")
+
+
+def clean_and_shorten(text: str, max_sentences: int = MAX_REPLY_SENTENCES) -> str:
+    """Чистит ответ Кушки.
+
+    Убирает заголовок «Кушка:», попытки дописать реплику пользователя
+    («Ты: ...») и обрезает ответ после max_sentences-го конца предложения
+    (., !, ?), чтобы не обрывать на полуслове.
+    """
+    t = text.strip()
+    while t.startswith(BOT_NAME + ":"):
+        t = t[len(BOT_NAME) + 1:].strip()
+    m = _USER_ATTEMPT_RE.search(t)
+    if m is not None:
+        t = t[:m.start()].rstrip()
+    end = _sentence_cut_index(t, max_sentences)
+    if end is not None:
+        t = t[:end]
+    return t.strip()
 
 
 def clean_bot_reply(text: str) -> str:
-    """Убирает лишние пробелы и возможный заголовок «Кушка:» в начале ответа."""
-    t = text.strip()
-    if t.startswith(BOT_NAME + ":"):
-        t = t[len(BOT_NAME) + 1:].strip()
-    return t
+    """Ответ для чата: clean_and_shorten с двумя предложениями по умолчанию."""
+    return clean_and_shorten(text, MAX_REPLY_SENTENCES)
 
 
 class ChatSession:
     """Память диалога: храним последние 20 сообщений (10 обменов),
-    а в промпт подаём только 3 последних обмена, чтобы маленькая модель не сбивалась."""
+    а в промпт подаём только последние 4 сообщения (2 обмена), чтобы модель не сбивалась."""
 
     max_stored_turns = 10   # 10 обменов «вопрос-ответ» = 20 сообщений
-    max_prompt_turns = 3    # 3 последних обмена идут в контекст модели
+    max_prompt_turns = 2    # 2 последних обмена = 4 сообщения идут в контекст модели
 
     def __init__(self):
         self.turns: list[tuple[str, str]] = []
@@ -705,6 +761,7 @@ def settings_box(p: GenParams) -> str:
     seed = "случайный" if p.seed is None else str(p.seed)
     rows = [
         ("Длина ответа", f"{p.max_tokens} ток."),
+        ("Минимум токенов", str(p.min_tokens)),
         ("Температура", _fmt_num(p.temperature) + (" (жадно)" if p.temperature == 0 else "")),
         ("top-k", str(p.top_k) + (" (выкл.)" if p.top_k == 0 else "")),
         ("top-p", _fmt_num(p.top_p) + (" (выкл.)" if p.top_p == 1.0 else "")),
@@ -1010,12 +1067,13 @@ HELP_TEXT = """Команды:
   /exit                — выход (также /quit, /q)
   /clear               — очистить память диалога (в режиме чата)
   /settings            — показать текущие параметры
-  /len N               — максимум новых токенов (по умолчанию 28; для стихов можно 60)
-  /temp X              — температура: 0 = жадно, 0.65 = обычно, >1 = креативнее
-  /top_k N             — top-k сэмплирование (по умолчанию 35; 0 = выключить)
-  /top_p X             — nucleus sampling, 0 < X <= 1 (по умолчанию 0.82; 1 = выключить)
-  /rep X               — штраф за повторы, X > 0 (по умолчанию 1.3; 1 = выключить)
-  /ngram N             — запрет повтора n-грамм подряд (по умолчанию 3; 0 = выключить)
+  /len N               — максимум новых токенов (по умолчанию 45; для стихов можно 80)
+  /min N               — минимум новых токенов до стоп-токена (по умолчанию 2)
+  /temp X              — температура: 0 = жадно, 0.72 = обычно, >1 = креативнее
+  /top_k N             — top-k сэмплирование (по умолчанию 50; 0 = выключить)
+  /top_p X             — nucleus sampling, 0 < X <= 1 (по умолчанию 0.9; 1 = выключить)
+  /rep X               — штраф за повторы, X > 0 (по умолчанию 1.22; 1 = выключить)
+  /ngram N             — запрет повтора n-грамм подряд (по умолчанию 0 = выключен)
   /seed N              — фиксированный seed; /seed без числа — случайный
   /reset               — вернуть параметры по умолчанию
 Русские псевдонимы: /помощь, /выход, /очистить, /настройки, /длина, /температура, /повтор, /сид, /сброс."""
@@ -1054,7 +1112,23 @@ def apply_command(line: str, p: GenParams, defaults: GenParams):
         if v < 1:
             return "err", "Длина должна быть >= 1."
         p.max_tokens = v
+        if p.min_tokens > p.max_tokens:
+            p.min_tokens = p.max_tokens
         return "ok", f"Максимум новых токенов = {v}"
+
+    if cmd in ("/min", "/min_tokens", "/минимум"):
+        if not arg:
+            return "msg", f"Минимум новых токенов = {p.min_tokens}"
+        try:
+            v = int(arg)
+        except ValueError:
+            return "err", "Нужно целое число: /min 2"
+        if v < 0:
+            return "err", "Минимум должен быть >= 0."
+        if v > p.max_tokens:
+            return "err", f"Минимум не может быть больше максимума ({p.max_tokens})."
+        p.min_tokens = v
+        return "ok", f"Минимум новых токенов = {v}"
 
     if cmd in ("/temp", "/temperature", "/температура", "/т"):
         if not arg:
@@ -1062,7 +1136,7 @@ def apply_command(line: str, p: GenParams, defaults: GenParams):
         try:
             v = float(arg.replace(",", "."))
         except ValueError:
-            return "err", "Нужно число: /temp 0.65"
+            return "err", "Нужно число: /temp 0.72"
         if v < 0:
             return "err", "Температура не может быть отрицательной."
         p.temperature = v
@@ -1074,7 +1148,7 @@ def apply_command(line: str, p: GenParams, defaults: GenParams):
         try:
             v = int(arg)
         except ValueError:
-            return "err", "Нужно целое число: /top_k 35"
+            return "err", "Нужно целое число: /top_k 50"
         if v < 0:
             return "err", "top_k должен быть >= 0 (0 = выключить)."
         p.top_k = v
@@ -1086,7 +1160,7 @@ def apply_command(line: str, p: GenParams, defaults: GenParams):
         try:
             v = float(arg.replace(",", "."))
         except ValueError:
-            return "err", "Нужно число: /top_p 0.82"
+            return "err", "Нужно число: /top_p 0.9"
         if not (0.0 < v <= 1.0):
             return "err", "top_p должен быть в диапазоне (0, 1]."
         p.top_p = v
@@ -1098,7 +1172,7 @@ def apply_command(line: str, p: GenParams, defaults: GenParams):
         try:
             v = float(arg.replace(",", "."))
         except ValueError:
-            return "err", "Нужно число: /rep 1.3"
+            return "err", "Нужно число: /rep 1.22"
         if v <= 0:
             return "err", "Штраф за повторы должен быть > 0."
         p.rep = v
@@ -1110,7 +1184,7 @@ def apply_command(line: str, p: GenParams, defaults: GenParams):
         try:
             v = int(arg)
         except ValueError:
-            return "err", "Нужно целое число: /ngram 3"
+            return "err", "Нужно целое число: /ngram 3 (0 = выключить)"
         if v < 0:
             return "err", "Значение должно быть >= 0 (0 = выключить)."
         p.no_repeat_ngram = v
@@ -1321,7 +1395,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="run.py",
         description="Локальный запуск языковой модели (GPT-2) в терминале: чат с Кушкой или продолжение текста.",
         epilog='Примеры: python run.py  |  python run.py "Привет, как дела?"  |  '
-               'python run.py --raw "Жил-был старик" -n 60 -t 0.72',
+               'python run.py --raw "Жил-был старик" -n 80 -t 0.9',
     )
     p.add_argument("prompt", nargs="*",
                    help="сообщение для Кушки (или начало текста в режиме --raw); без него — интерактивный режим")
@@ -1329,6 +1403,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="режим продолжения текста без диалога (модель продолжает введённый текст)")
     p.add_argument("-n", "--max-tokens", type=int, default=d.max_tokens,
                    help=f"максимум новых токенов (по умолчанию {d.max_tokens})")
+    p.add_argument("--min-tokens", type=int, default=d.min_tokens,
+                   help=f"минимум новых токенов до стоп-токена (по умолчанию {d.min_tokens})")
     p.add_argument("-t", "--temperature", type=float, default=d.temperature,
                    help=f"температура, 0 = жадно (по умолчанию {d.temperature})")
     p.add_argument("--top-k", type=int, default=d.top_k,
@@ -1344,7 +1420,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto",
                    help="где считать: auto = CUDA если доступна, иначе CPU (по умолчанию auto)")
     p.add_argument("--dtype", choices=["auto", "float32", "float16", "bfloat16"], default="auto",
-                   help="точность вычислений: auto = float32 (быстрее всего на этой модели)")
+                   help="точность вычислений: auto = float16 на CUDA, float32 на CPU")
     p.add_argument("--model-dir", default=str(SCRIPT_DIR),
                    help="папка с config.json, model.safetensors, tokenizer.json (по умолчанию папка скрипта)")
     p.add_argument("--quiet", action="store_true", help="не выводить статистику и служебные сообщения")
@@ -1362,6 +1438,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.max_tokens < 1:
         parser.error("--max-tokens должен быть >= 1")
+    if args.min_tokens < 0:
+        parser.error("--min-tokens должен быть >= 0")
+    if args.min_tokens > args.max_tokens:
+        parser.error("--min-tokens не может быть больше --max-tokens")
     if args.temperature < 0:
         parser.error("--temperature не может быть отрицательной")
     if args.top_k < 0:
@@ -1392,6 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
     defaults = GenParams()
     params = GenParams(
         max_tokens=args.max_tokens,
+        min_tokens=args.min_tokens,
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,

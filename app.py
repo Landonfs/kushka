@@ -782,7 +782,7 @@ class KushkaApp:
             if len(err) > 34:
                 err = err[:33] + "…"
             return ["модель не загрузилась", err, "проверь файлы модели рядом"]
-        return ["загружаю модель…", "GPT-2 · 12 слоёв · 125 млн", "cuda или cpu · автоматически"]
+        return ["загружаю модель…", "GPT-2 medium · 24 слоя · 355 млн", "cuda или cpu · float16 на GPU"]
 
     def _badge_text(self):
         if self.model_ready and self.device is not None:
