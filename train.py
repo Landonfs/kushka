@@ -3,12 +3,15 @@
 """Дообучение Кушки (ruGPT-2 small) на локальном компьютере.
 
 Перенесённый из Google Colab скрипт: тот же формат диалогов «Ты: ... / Кушка: ...»
-и те же гиперпараметры (12 эпох, lr=1.5e-5, batch=16, max_length=140, warmup=100).
+и те же гиперпараметры (lr=1.5e-5, batch=16, max_length=140, warmup=100).
 Отличия от Colab-версии:
 
   * нет установки пакетов (!pip install) и Google Диска — всё сохраняется локально;
   * модель берётся из папки проекта (или из ./kushka_dumb_cat, если она уже обучена);
   * результат сохраняется в ./kushka_dumb_cat и упаковывается в ./kushka_dumb_cat.zip;
+  * число эпох: по умолчанию 4 вместо 12 (обучение ~40–60 минут, а не 2–3 часа);
+    при запуске скрипт спрашивает, сколько эпох обучать (2 / 4 / 8 / своё число),
+    либо можно сразу указать флагом --epochs N — тогда вопрос не задаётся;
   * в конце печатается пробный ответ обученной Кушки;
 
 К 5 частям из Colab-скрипта добавлены ещё 5 датасетов с Hugging Face (все — русский язык):
@@ -25,8 +28,9 @@
 (они уже добавлены в requirements-train.txt).
 
 Запуск:
-    python train.py                     # полное дообучение (12 эпох, ~1–2 часа на GTX 1660 SUPER)
-    python train.py --epochs 3          # быстрее
+    python train.py                     # спросит число эпох (Enter = 4, ~40–60 минут на GTX 1660 SUPER)
+    python train.py --epochs 2          # быстро (~20–30 минут), без вопроса
+    python train.py --epochs 8          # глубже (~1,5–2 часа)
     python train.py --limit 100         # маленькая выборка для проверки
     python train.py --max-steps 5       # просто проверить, что всё работает
     python train.py --help              # все параметры
@@ -49,6 +53,9 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+
+# Сколько эпох обучать по умолчанию (в Colab было 12 — это 2–3 часа на GTX 1660 SUPER).
+DEFAULT_EPOCHS = 4
 
 try:
     import torch
@@ -472,7 +479,7 @@ def train_with_oom_fallback(model_path: str, tokenizer, train_raw, args, model_o
         model = AutoModelForCausalLM.from_pretrained(model_path)
         trainer = make_trainer(model, tokenizer, train_raw, args, batch_size, model_output)
         try:
-            print(f"Запускаю обучение: {args.epochs} эпох, lr={args.lr:g}, "
+            print(f"Запускаю обучение: {args.epochs:g} эпох, lr={args.lr:g}, "
                   f"max_length={args.max_length}, batch={batch_size}, "
                   f"fp16={torch.cuda.is_available()}", flush=True)
             trainer.train()
@@ -526,6 +533,33 @@ def make_zip(save_path: Path) -> Path:
 # Аргументы командной строки
 # --------------------------------------------------------------------------
 
+def ask_epochs(default: float = DEFAULT_EPOCHS) -> float:
+    """Спрашивает у пользователя число эпох (Enter — значение по умолчанию)."""
+    print("\nСколько эпох обучать Кушку?")
+    print("  1 — быстро    (2 эпохи, ~20–30 минут)")
+    print(f"  2 — стандарт  ({default:g} эпохи, ~40–60 минут)")
+    print("  3 — глубоко   (8 эпох, ~1,5–2 часа)")
+    print("  или введите своё число эпох (например, 5)")
+    try:
+        ans = input(f"Ваш выбор [Enter = {default:g}]: ").strip().replace(",", ".")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return default
+    if not ans:
+        return default
+    presets = {"1": 2.0, "2": float(default), "3": 8.0}
+    if ans in presets:
+        return presets[ans]
+    try:
+        value = float(ans)
+        if value <= 0:
+            raise ValueError
+        return value
+    except ValueError:
+        print(f"Не понял «{ans}» — использую {default:g} эпох.")
+        return default
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="train.py",
@@ -536,7 +570,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="папка с базовой моделью (по умолчанию: ./kushka_dumb_cat, иначе папка проекта)")
     p.add_argument("--output-dir", default=str(SCRIPT_DIR / "kushka_dumb_cat"),
                    help="куда сохранить обученную модель")
-    p.add_argument("--epochs", type=float, default=12, help="число эпох обучения")
+    p.add_argument("--epochs", type=float, default=None,
+                   help=f"число эпох обучения (если не указать — спросит при запуске; по умолчанию {DEFAULT_EPOCHS})")
     p.add_argument("--batch-size", type=int, default=16, help="размер батча (при нехватке памяти уменьшится сам)")
     p.add_argument("--lr", type=float, default=1.5e-5, help="learning rate")
     p.add_argument("--max-length", type=int, default=140, help="максимальная длина примера в токенах")
@@ -562,6 +597,14 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     args = build_parser().parse_args(argv)
+    if args.epochs is None:
+        if sys.stdin.isatty():
+            args.epochs = ask_epochs()
+        else:
+            args.epochs = float(DEFAULT_EPOCHS)
+    if args.epochs <= 0:
+        print("Число эпох должно быть больше нуля.", file=sys.stderr)
+        return 2
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
