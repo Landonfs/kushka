@@ -2,14 +2,23 @@
 # -*- coding: utf-8 -*-
 """Дообучение Кушки (ruGPT-2 small) на локальном компьютере.
 
-Перенесённый из Google Colab скрипт: те же датасеты, тот же формат диалогов
-«Ты: ... / Кушка: ...», те же гиперпараметры (12 эпох, lr=1.5e-5, batch=16,
-max_length=140, warmup=100). Отличия от Colab-версии:
+Перенесённый из Google Colab скрипт: тот же формат диалогов «Ты: ... / Кушка: ...»
+и те же гиперпараметры (12 эпох, lr=1.5e-5, batch=16, max_length=140, warmup=100).
+Отличия от Colab-версии:
 
   * нет установки пакетов (!pip install) и Google Диска — всё сохраняется локально;
   * модель берётся из папки проекта (или из ./kushka_dumb_cat, если она уже обучена);
   * результат сохраняется в ./kushka_dumb_cat и упаковывается в ./kushka_dumb_cat.zip;
-  * в конце печатается пробный ответ обученной Кушки.
+  * в конце печатается пробный ответ обученной Кушки;
+
+К 5 частям из Colab-скрипта добавлены ещё 5 датасетов с Hugging Face (все — русский язык):
+  * Den4ikAI/russian_dialogues              (MIT)        — 1 500 бытовых диалогов;
+  * Den4ikAI/russian_instructions_2         (MIT)        — 1 000 коротких вопросов-ответов;
+  * Expotion/russian-facts-qa               (CC-BY-SA-4) —   800 вопросов о фактах;
+  * IgorVolochay/russian_jokes              (MIT)        —   800 анекдотов;
+  * NelvoraAI/russian-math-dialogues        (Apache-2.0) —   400 текстовых задач по математике.
+
+Итого ≈14 500 примеров (было ≈10 000).
 
 Перед запуском должны быть установлены библиотеки обучения:
     pip install -U transformers datasets accelerate trl
@@ -190,6 +199,152 @@ def collect_dvach(tokenizer, limit: int, start: int = 4000, max_scan: int = 2500
     return samples
 
 
+# --------------------------------------------------------------------------
+# Дополнительные датасеты с Hugging Face (добавлены к 5 частям из Colab)
+# --------------------------------------------------------------------------
+
+def collect_everyday_dialogues(tokenizer, limit: int, target: int = 1500,
+                               start: int = 30000, max_scan: int = 60000) -> list[str]:
+    """Бытовые диалоги из Den4ikAI/russian_dialogues (MIT).
+
+    Короткие пары «вопрос — ответ» из повседневной речи: делает Кушку живее
+    в обычном разговоре («как дела?», «что делаешь?» и т. п.).
+    """
+    eos = tokenizer.eos_token
+    want = _cap(target, limit)
+    samples: list[str] = []
+    ds = load_dataset("Den4ikAI/russian_dialogues", split="train", streaming=True).skip(start)
+    for i, row in enumerate(ds):
+        if i >= max_scan:
+            break
+        q = str(row.get("question", "")).strip().replace("\n", " ")
+        a = str(row.get("answer", "")).strip().replace("\n", " ")
+        if (5 <= len(q) <= 100 and 3 <= len(a) <= 120
+                and not NOISE_FILTER.search(q) and not NOISE_FILTER.search(a)):
+            q = q[0].upper() + q[1:]
+            samples.append(f"Ты: {q}\nКушка: {a}{eos}")
+            if len(samples) >= want:
+                break
+    return samples
+
+
+def collect_qa(tokenizer, limit: int, target: int = 1000,
+               start: int = 0, max_scan: int = 15000) -> list[str]:
+    """Короткие вопросы-ответы из Den4ikAI/russian_instructions_2 (MIT).
+
+    Общие вопросы («что делать, если...», «как...», «почему...») с короткими
+    ответами, которые целиком помещаются в контекст 140 токенов.
+    """
+    eos = tokenizer.eos_token
+    want = _cap(target, limit)
+    samples: list[str] = []
+    ds = load_dataset("Den4ikAI/russian_instructions_2", split="train", streaming=True).skip(start)
+    for i, row in enumerate(ds):
+        if i >= max_scan:
+            break
+        q = str(row.get("question", "")).strip().replace("\n", " ")
+        a = str(row.get("answer", "")).strip().replace("\n", " ")
+        if (5 <= len(q) <= 110 and 5 <= len(a) <= 230 and len(q) + len(a) <= 330
+                and not NOISE_FILTER.search(q) and not NOISE_FILTER.search(a)):
+            if q and q[0].islower():
+                q = q[0].upper() + q[1:]
+            samples.append(f"Ты: {q}\nКушка: {a}{eos}")
+            if len(samples) >= want:
+                break
+    return samples
+
+
+def collect_facts(tokenizer, limit: int, target: int = 800,
+                  start: int = 0, max_scan: int = 2000) -> list[str]:
+    """Вопросы о фактах из Expotion/russian-facts-qa (CC-BY-SA-4.0).
+
+    «Кто такой...», «Когда...», «Какой город...» — короткие энциклопедические
+    ответы, расширяют кругозор и словарный запас Кушки.
+    """
+    eos = tokenizer.eos_token
+    want = _cap(target, limit)
+    samples: list[str] = []
+    ds = load_dataset("Expotion/russian-facts-qa", split="train", streaming=True).skip(start)
+    for i, row in enumerate(ds):
+        if i >= max_scan:
+            break
+        q = str(row.get("q", "")).strip().replace("\n", " ")
+        a = str(row.get("a", "")).strip().replace("\n", " ")
+        if (8 <= len(q) <= 110 and 10 <= len(a) <= 220 and len(q) + len(a) <= 320
+                and not NOISE_FILTER.search(q) and not NOISE_FILTER.search(a)):
+            if q and q[0].islower():
+                q = q[0].upper() + q[1:]
+            samples.append(f"Ты: {q}\nКушка: {a}{eos}")
+            if len(samples) >= want:
+                break
+    return samples
+
+
+def collect_anecdotes(tokenizer, limit: int, target: int = 800,
+                      start: int = 0, max_scan: int = 3000) -> list[str]:
+    """Анекдоты из IgorVolochay/russian_jokes (MIT).
+
+    Формат как у мемов: «Ты: Расскажи анекдот / Кушка: <шутка> Мяу!».
+    """
+    eos = tokenizer.eos_token
+    want = _cap(target, limit)
+    samples: list[str] = []
+    ds = load_dataset("IgorVolochay/russian_jokes", split="train", streaming=True).skip(start)
+    for i, row in enumerate(ds):
+        if i >= max_scan:
+            break
+        t = str(row.get("text", "")).strip()
+        if 15 <= len(t) <= 170 and "\n" not in t and not NOISE_FILTER.search(t):
+            samples.append(f"Ты: Расскажи анекдот\nКушка: {t} Мяу!{eos}")
+            if len(samples) >= want:
+                break
+    return samples
+
+
+def collect_math_word_problems(tokenizer, limit: int, target: int = 400,
+                               start: int = 0, max_scan: int = 11277) -> list[str]:
+    """Текстовые задачи из NelvoraAI/russian-math-dialogues (Apache-2.0).
+
+    Датасет содержит диалоги user/assistant: в assistant лежит длинное пошаговое
+    решение. Для маленькой Кушки (max_length=140) берём только первую строку
+    ответа — короткий итог, например «У Рику 2125 стикеров.» — и убираем
+    markdown-разметку. Задачи со сложными формулами (LaTeX) пропускаем.
+    """
+    eos = tokenizer.eos_token
+    want = _cap(target, limit)
+    samples: list[str] = []
+    ds = load_dataset("NelvoraAI/russian-math-dialogues", split="train", streaming=True).skip(start)
+    for i, row in enumerate(ds):
+        if i >= max_scan:
+            break
+        user, asst = "", ""
+        for m in row.get("messages", []):
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            if role == "user" and not user:
+                user = str(m.get("content", "")).strip().replace("\n", " ")
+            elif role == "assistant" and not asst:
+                asst = str(m.get("content", "")).strip()
+        if not user or not asst:
+            continue
+        answer = asst.split("\n")[0].strip().replace("**", "")
+        if len(answer) > 140:
+            cut = answer.find(". ")
+            if cut != -1:
+                answer = answer[:cut + 1]
+        if any(ch in answer for ch in ("\\", "$", "{", "}")) or any(ch in user for ch in ("\\", "$", "{", "}")):
+            continue
+        if user[0].islower():
+            user = user[0].upper() + user[1:]
+        if (10 <= len(user) <= 140 and 4 <= len(answer) <= 130
+                and not NOISE_FILTER.search(user) and not NOISE_FILTER.search(answer)):
+            samples.append(f"Ты: {user}\nКушка: {answer}{eos}")
+            if len(samples) >= want:
+                break
+    return samples
+
+
 def collect_lore(tokenizer, limit: int) -> list[str]:
     """ЧАСТЬ 3: Дерзкий кошачий лор Кушки (~1 800 шт.)."""
     eos = tokenizer.eos_token
@@ -229,34 +384,36 @@ def collect_poems(tokenizer, limit: int) -> list[str]:
 
 
 def build_dataset(tokenizer, args) -> Dataset:
-    """Собирает все 5 частей, перемешивает и возвращает датасет с колонкой text."""
+    """Собирает все части, перемешивает и возвращает датасет с колонкой text."""
     t0 = time.time()
+    parts: list[str] = []
 
-    print(f"1/5. Собираю свежие внятные диалоги... (пропускаю {args.dialog_skip})", flush=True)
-    dialog = collect_dialogues(tokenizer, args.limit, args.dialog_skip)
-    print(f"     диалогов: {len(dialog)}  [{time.time() - t0:.1f} с]", flush=True)
+    def add(title: str, fn, *fn_args) -> None:
+        t1 = time.time()
+        print(title, flush=True)
+        samples = fn(tokenizer, args.limit, *fn_args)
+        parts.extend(samples)
+        print(f"     примеров: {len(samples)}  [{time.time() - t1:.1f} с]", flush=True)
 
-    t1 = time.time()
-    print("2/5. Добавляю свежие мемы и Двач...", flush=True)
-    memes = collect_memes(tokenizer, args.limit)
-    print(f"     мемов: {len(memes)}  [{time.time() - t1:.1f} с]", flush=True)
-    t1 = time.time()
-    dvach = collect_dvach(tokenizer, args.limit)
-    print(f"     Двач: {len(dvach)}  [{time.time() - t1:.1f} с]", flush=True)
+    # --- 5 частей из исходного Colab-скрипта ---
+    add(f"1/8. Собираю свежие внятные диалоги... (пропускаю {args.dialog_skip})",
+        collect_dialogues, args.dialog_skip)
+    add("2/8. Добавляю свежие мемы и Двач...", collect_memes)
+    add("     ...и посты Двача...", collect_dvach)
 
-    print("3/5. Укрепляю характер дерзкой кошки Кушки...", flush=True)
-    lore = collect_lore(tokenizer, args.limit)
-    print(f"     лор: {len(lore)}", flush=True)
+    # --- Новые датасеты с Hugging Face ---
+    add("3/8. Добавляю бытовые диалоги (Den4ikAI/russian_dialogues)...", collect_everyday_dialogues)
+    add("4/8. Добавляю короткие вопросы-ответы (Den4ikAI/russian_instructions_2)...", collect_qa)
+    add("5/8. Добавляю вопросы о фактах (Expotion/russian-facts-qa)...", collect_facts)
+    add("6/8. Добавляю анекдоты (IgorVolochay/russian_jokes)...", collect_anecdotes)
+    add("7/8. Добавляю текстовые задачи (NelvoraAI/russian-math-dialogues)...", collect_math_word_problems)
 
-    print("4/5. Укрепляю математику...", flush=True)
-    math = collect_math(tokenizer, args.limit)
-    print(f"     математика: {len(math)}", flush=True)
+    # --- Характер, математика и стихи из исходного Colab-скрипта ---
+    add("8/8. Укрепляю характер дерзкой кошки Кушки...", collect_lore)
+    add("     ...математику...", collect_math)
+    add("     ...и стихи...", collect_poems)
 
-    print("5/5. Укрепляю стихи...", flush=True)
-    poems = collect_poems(tokenizer, args.limit)
-    print(f"     стихи: {len(poems)}", flush=True)
-
-    all_samples = dialog + memes + dvach + lore + math + poems
+    all_samples = parts
     print(f"Всего собрано: {len(all_samples)} примеров за {time.time() - t0:.1f} с.", flush=True)
     return Dataset.from_dict({"text": all_samples}).shuffle(seed=args.seed)
 
@@ -387,7 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--logging-steps", type=int, default=200, help="как часто печатать loss")
     p.add_argument("--seed", type=int, default=42, help="seed для перемешивания и обучения")
     p.add_argument("--limit", type=int, default=0,
-                   help="ограничить число примеров в каждой из 5 частей (0 = без ограничения; удобно для проверки)")
+                   help="ограничить число примеров в каждой части (0 = без ограничения; удобно для проверки)")
     p.add_argument("--max-steps", type=int, default=0,
                    help="остановиться после N шагов обучения (0 = все эпохи; удобно для проверки)")
     p.add_argument("--dialog-skip", type=int, default=60000,
